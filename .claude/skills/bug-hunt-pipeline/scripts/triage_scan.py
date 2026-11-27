@@ -39,6 +39,7 @@ PATTERNS: list[tuple[str, re.Pattern, str]] = [
 
 EXCLUDE_DIRS = {"third_party", "out", "build", ".git", "node_modules",
                 "test", "tests", "testing", "test_support", "fuzzers"}
+FIRST_PARTY_THIRD_PARTY = {"blink", "ipcz", "liburlpattern"}
 EXCLUDE_FILE_RE = re.compile(
     r"(_test|_unittest|_browsertest|_fuzzer|_fuzztest|_perftest|"
     r"_test_util|_test_utils|_mock|fake_|mock_|test_)\w*\.(cc|h|mm|cpp)$|"
@@ -72,6 +73,23 @@ def _rel(path: str) -> str:
     return path[2:] if path.startswith("./") else path
 
 
+UNSAFE_BLOCK_OPEN_RE = re.compile(r"UNSAFE_(TODO|BUFFERS)\(\s*\{")
+
+
+def _in_unsafe_block(lines: list[str], i: int, lookback: int = 40) -> bool:
+    """True if line i sits inside a multi-line `UNSAFE_TODO({ ... })` block.
+
+    Stops at the first `});` (end of an earlier block); a bare `}` may just
+    close a switch/if inside the block, so it does not stop the search.
+    """
+    for j in range(i - 1, max(-1, i - lookback - 1), -1):
+        if UNSAFE_BLOCK_OPEN_RE.search(lines[j]):
+            return True
+        if lines[j].strip().startswith("});"):
+            return False
+    return False
+
+
 def scan_file(path: str) -> list[Hit]:
     try:
         with open(path, "r", encoding="utf-8", errors="ignore") as f:
@@ -85,7 +103,7 @@ def scan_file(path: str) -> list[Hit]:
     hits: list[Hit] = []
     for i, line in enumerate(lines):
         stripped = line.strip()
-        if stripped.startswith("//"):
+        if stripped.startswith(("//", "#include", "*", "/*")):
             continue
         for slug, pattern, reason in PATTERNS:
             if not pattern.search(line):
@@ -96,7 +114,8 @@ def scan_file(path: str) -> list[Hit]:
             if slug == "unretained":
                 if SELF_OWNED_RE.search(window) or LIFETIME_COMMENT_RE.search(window):
                     continue  # self-owned receiver idiom / justified
-            if "UNSAFE_TODO" in window:
+            if ("UNSAFE_TODO" in window or "UNSAFE_BUFFERS" in window or
+                    _in_unsafe_block(lines, i)):
                 score -= 2
                 notes.append("UNSAFE_TODO")
             if legacy:
@@ -111,7 +130,14 @@ def walk(root: str, exts: set[str]) -> list[str]:
         return [root]
     files = []
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d not in EXCLUDE_DIRS]
+        if os.path.basename(dirpath) == "third_party":
+            # Most of third_party/ is vendored code, but these are Chromium's
+            # own code and are span-enforced as first-party
+            # (build/config/unsafe_buffers_paths.txt).
+            dirnames[:] = [d for d in dirnames if d in FIRST_PARTY_THIRD_PARTY]
+            continue
+        dirnames[:] = [d for d in dirnames
+                       if d not in EXCLUDE_DIRS or d == "third_party"]
         for fn in filenames:
             if fn.rsplit(".", 1)[-1] in exts and not EXCLUDE_FILE_RE.search(fn):
                 files.append(os.path.join(dirpath, fn))
